@@ -167,7 +167,7 @@ class PlexService:
                         self._library_titles_cache[lib_name] = [item.title for item in lib.all()]
                 
                 all_titles = self._library_titles_cache[lib_name]
-                matches = get_close_matches(mapped_title, all_titles, n=1, cutoff=0.8)
+                matches = get_close_matches(mapped_title, all_titles, n=1, cutoff=0.95)
                 
                 if matches:
                     fuzzy_title = matches[0]

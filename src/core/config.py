@@ -74,7 +74,7 @@ class ConfigManager:
             return self._config
         
         try:
-            with open(self.config_path, "r") as config_file:
+            with open(self.config_path, "r", encoding='utf-8') as config_file:
                 data = json.load(config_file)
                 self._config = Config(**data)
                 return self._config
