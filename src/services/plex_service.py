@@ -1,8 +1,11 @@
 """Plex service for managing Plex server connections and operations."""
 
-from turtle import title
 from typing import List, Optional, Tuple
 import xml.etree.ElementTree
+import re
+import unicodedata
+from collections import Counter
+from difflib import SequenceMatcher
 
 from plexapi.server import PlexServer
 import plexapi.exceptions
@@ -10,6 +13,48 @@ import requests
 import threading
 
 from ..core.config import Config
+from ..core.logger import get_logger
+
+# Plex adds disambiguators to titles ("Foundation (2021)", "Laid (US)") and
+# HAMA adds tags ("One Piece [anidb-69]"); they are ignored when comparing.
+_TITLE_SUFFIX = re.compile(r"(\s*\[[^\]]*\])+$|\s*\((?:\d{4}|US|UK|AU|NZ|CA|JP|KR)\)$", re.IGNORECASE)
+_MAPPING_YEAR = re.compile(r"^(.*\S)\s+\((\d{4})\)$")
+FUZZY_CUTOFF = 0.95
+YEAR_WINDOW = 1
+
+
+def normalize_title(title: Optional[str]) -> str:
+    """Lower-case, strip accents/punctuation and Plex/HAMA suffixes."""
+    s = title or ""
+    for _ in range(3):
+        s = _TITLE_SUFFIX.sub("", s).strip()
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = s.casefold().replace("&", " and ")
+    s = re.sub(r"[^\w\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+class _LibraryIndex:
+    """All items of one library, read once per run (one Plex GET)."""
+
+    def __init__(self, library):
+        self.library = library
+        self.rows = []
+        self.by_tmdb = {}
+        for item in library.all():
+            names = {normalize_title(item.title),
+                     normalize_title(getattr(item, "originalTitle", None)),
+                     normalize_title(getattr(item, "titleSort", None))} - {""}
+            tmdb = set()
+            try:
+                tmdb = {g.id[7:] for g in item.guids if g.id.startswith("tmdb://")}
+            except Exception:
+                pass
+            row = {"item": item, "title": item.title, "year": item.year, "names": names}
+            self.rows.append(row)
+            for t in tmdb:
+                self.by_tmdb.setdefault(t, row)
+        self.has_tmdb = bool(self.by_tmdb)
 
 
 class PlexService:
@@ -28,6 +73,11 @@ class PlexService:
         
         self._library_titles_cache = {}
         self._cache_lock = threading.Lock()
+        self._index = {}            # library title -> _LibraryIndex
+        self._match_cache = {}      # (library titles, title, year, tmdb) -> [items]
+        self.match_stats = Counter()
+        self.match_notes = []       # report lines: (category, text)
+        self.logger = get_logger()
     
     def setup(self, gui_mode: bool = False) -> Tuple[List, List]:
         """Setup Plex server connection and libraries.
@@ -103,102 +153,177 @@ class PlexService:
         
         return libraries
     
-    def find_in_library(self, libraries: List, title: str, year: Optional[int] = None) -> Optional[List]:
-        """Find item in library by title and optional year.
-        
+    # ------------------------------------------------------------------
+    # Matching
+    #
+    # Old behaviour (replaced 2026-11): plexapi `library.get(title)` is a
+    # substring search, so "You" matched "How Heavy Are the Dumbbells You
+    # Lift?" and "FROM" matched "Colin from Accounts"; a fuzzy title that
+    # failed the year window then fell back to ANY year (remakes: Berserk
+    # 2016 -> 1997, Moana 2026 -> 2016). Evidence: audit/evidence/
+    # poster-match-replay-2026-11-23.
+    #
+    # New order, per library:
+    #   1. TMDb GUID, when the set gives a TMDb id and the library has
+    #      tmdb:// GUIDs (TV Shows, Movies). Title and year don't matter.
+    #   2. Title equal after normalize_title() (title, originalTitle or
+    #      titleSort), year within +-1 (closest year wins; a tie is skipped).
+    #   3. Fuzzy (>= 0.95) on normalised titles, year within +-1.
+    #   No "any year" fallback. Near misses go to the mismatch report;
+    #   real exceptions can be pinned with a title mapping, optionally
+    #   with years: "Title (2017)": "Title (2015)".
+    # ------------------------------------------------------------------
+    def _get_index(self, library) -> _LibraryIndex:
+        with self._cache_lock:
+            idx = self._index.get(library.title)
+            if idx is None:
+                self.logger.info(f"Reading library '{library.title}' for matching...")
+                idx = _LibraryIndex(library)
+                self._index[library.title] = idx
+                self.logger.info(f"Library '{library.title}': {len(idx.rows)} items, "
+                                 f"{len(idx.by_tmdb)} with TMDb GUIDs")
+            return idx
+
+    def _apply_mapping(self, title: str, year: Optional[int]):
+        mappings = self.config.title_mappings or {}
+        target = None
+        if year is not None and f"{title} ({year})" in mappings:
+            target = mappings[f"{title} ({year})"]
+        elif title in mappings:
+            target = mappings[title]
+        if target is None:
+            return title, year, False
+        m = _MAPPING_YEAR.match(target)
+        if m:
+            return m.group(1), int(m.group(2)), True
+        return target, year, True
+
+    @staticmethod
+    def _year_ok(row, year) -> bool:
+        return year is None or (row["year"] is not None and abs(row["year"] - year) <= YEAR_WINDOW)
+
+    def _match_in_index(self, idx: _LibraryIndex, norm: str, year, tmdb_id):
+        """Return (row, method) or (None, reason)."""
+        guid_missed = False
+        if tmdb_id and idx.has_tmdb:
+            row = idx.by_tmdb.get(str(tmdb_id))
+            if row:
+                return row, "guid"
+            guid_missed = True
+        suffix = "(guid-miss)" if guid_missed else ""
+
+        cands = [r for r in idx.rows if norm in r["names"] and self._year_ok(r, year)]
+        if cands:
+            dist = lambda r: abs((r["year"] or 0) - year) if year is not None else 0
+            best = min(dist(r) for r in cands)
+            best_rows = [r for r in cands if dist(r) == best]
+            if len(best_rows) > 1:
+                return None, "ambiguous:" + "; ".join(f"'{r['title']}' ({r['year']})" for r in best_rows)
+            row = best_rows[0]
+            if year is None or row["year"] == year:
+                return row, "title" + suffix
+            return row, f"title-year{row['year'] - year:+d}" + suffix
+
+        matcher = SequenceMatcher()
+        matcher.set_seq2(norm)
+        scored = []
+        for r in idx.rows:
+            if not self._year_ok(r, year):
+                continue
+            best = 0.0
+            for n in r["names"]:
+                matcher.set_seq1(n)
+                if matcher.real_quick_ratio() >= FUZZY_CUTOFF and matcher.quick_ratio() >= FUZZY_CUTOFF:
+                    best = max(best, matcher.ratio())
+            if best >= FUZZY_CUTOFF:
+                scored.append((best, r))
+        if scored:
+            top = max(s for s, _ in scored)
+            top_rows = [r for s, r in scored if s == top]
+            if len(top_rows) > 1:
+                return None, "ambiguous:" + "; ".join(f"'{r['title']}' ({r['year']})" for r in top_rows)
+            row = top_rows[0]
+            yr = "" if year is None or row["year"] == year else f"-year{row['year'] - year:+d}"
+            return row, f"fuzzy{yr}({top:.3f})" + suffix
+        return None, "miss"
+
+    def _note(self, category: str, text: str):
+        with self._cache_lock:
+            self.match_notes.append((category, text))
+
+    def find_in_library(self, libraries: List, title: str, year: Optional[int] = None,
+                        tmdb_id: Optional[str] = None) -> Optional[List]:
+        """Find an item by TMDb id / title / year in each of the given libraries.
+
         Args:
             libraries: List of library objects to search.
-            title: Title to search for.
-            year: Optional year to filter by.
-            
+            title: Title from the poster set.
+            year: Optional year from the poster set.
+            tmdb_id: Optional TMDb id from the poster set (MediUX).
+
         Returns:
-            List of found items or None.
+            List of found items (at most one per library) or None.
         """
-        from difflib import get_close_matches
-        
-        # Check if there's a manual mapping for this title
-        mapped_title = self.config.title_mappings.get(title, title)
-        if mapped_title != title:
-            print(f"ℹ Using title mapping: '{title}' -> '{mapped_title}'")
-        
-        items = []
-        
-        # Try exact year, then previous year, then next year
-        # Help reduce mismatches due to release date differences that were resulting in unnecessary fuzzy matches
-        def fetch_with_year_window(library, target_title, target_year):
-            years_to_try = [target_year, target_year - 1, target_year + 1]
-            
-            for y in years_to_try:
-                try:
-                    found = library.get(target_title, year=y)
-                    if found:
-                        if y != target_year:
-                            print(f"ℹ Found '{target_title}' with year {y} (requested {target_year})")
-                        return found
-                except:
-                    continue
-            return None
-        
-        # Try exact match first with mapped title
+        cache_key = (tuple(lib.title for lib in libraries), title, year, str(tmdb_id) if tmdb_id else None)
+        with self._cache_lock:
+            if cache_key in self._match_cache:
+                return self._match_cache[cache_key]
+
+        mapped, myear, used_mapping = self._apply_mapping(title, year)
+        norm = normalize_title(mapped)
+        items, parts, methods = [], [], []
         for lib in libraries:
             try:
-                if year is not None:
-                    library_item = fetch_with_year_window(lib, mapped_title, year)
-                else:
-                    library_item = lib.get(mapped_title)
-                
-                if library_item:
-                    items.append(library_item)
-            except:
-                pass
-        
-        if items:
-            return items
-        
-        # Try fuzzy matching if exact match failed
-        for lib in libraries:
-            try:
-                lib_name = getattr(lib, 'title', str(id(lib)))
-                
-                with self._cache_lock:
-                    if lib_name not in self._library_titles_cache:
-                        print(f"ℹ Fetching and caching title list for library '{lib_name}'...")
-                        # cache lib.all titles to avoid multiple API calls during fuzzy matching
-                        self._library_titles_cache[lib_name] = [item.title for item in lib.all()]
-                
-                all_titles = self._library_titles_cache[lib_name]
-                matches = get_close_matches(mapped_title, all_titles, n=1, cutoff=0.95)
-                
-                if matches:
-                    fuzzy_title = matches[0]
-                    print(f"ℹ Fuzzy matched '{mapped_title}' to '{fuzzy_title}'")
-                    library_item = None
-                    
-                    # Try with year first if provided
-                    if year is not None:
-                        library_item = fetch_with_year_window(lib, fuzzy_title, year)
-                    
-                        # If strictly failed year window, fallback to ANY year
-                        if not library_item:
-                            print(f"ℹ Year mismatch for '{fuzzy_title}', trying without year filter")
-                            try:
-                                library_item = lib.get(fuzzy_title)
-                            except:
-                                pass
-                    else:
-                        library_item = lib.get(fuzzy_title)
-                    
-                    if library_item:
-                        items.append(library_item)
+                idx = self._get_index(lib)
             except Exception as e:
-                pass
-        
+                self.logger.error(f"Could not read library '{lib.title}': {e}")
+                continue
+            row, method = self._match_in_index(idx, norm, myear, tmdb_id)
+            if row:
+                items.append(row["item"])
+                methods.append(method)
+                parts.append(f"{lib.title}: '{row['title']}' ({row['year']}) [{row['item'].ratingKey}] via {method}")
+            elif method.startswith("ambiguous"):
+                parts.append(f"{lib.title}: {method}")
+                self._note("AMBIGUOUS (skipped)", f"'{title}' ({year}) in {lib.title}: {method[10:]}")
+
+        label = f"'{title}' ({year})" + (f" tmdb={tmdb_id}" if tmdb_id else "") + \
+                (f" mapped to '{mapped}' ({myear})" if used_mapping else "")
         if items:
-            return items
-        
-        year_str = f" - {year}" if year else ""
-        print(f"{title}{year_str} not found, skipping.")
-        return None
+            self.logger.debug(f"MATCH {label} -> " + " | ".join(parts))
+            for m, p in zip(methods, parts):
+                if m != "guid" and m != "title":
+                    category = ("YEAR +-1" if m.startswith("title-year") else
+                                "FUZZY" if m.startswith("fuzzy") else "TITLE AFTER GUID MISS")
+                    self._note(category, f"{label} -> {p}")
+            if len(items) > 1:
+                self._note("MATCHED IN SEVERAL LIBRARIES", f"{label} -> " + " | ".join(parts))
+            with self._cache_lock:
+                m = methods[0]
+                self.match_stats["guid" if m == "guid" else
+                                 "title year+-1" if m.startswith("title-year") else
+                                 "fuzzy" if m.startswith("fuzzy") else "title"] += 1
+        else:
+            self.logger.debug(f"MISS  {label}" + (f" ({'; '.join(parts)})" if parts else ""))
+            with self._cache_lock:
+                self.match_stats["miss"] += 1
+            # Same title in another year? That is the case the old any-year fallback "fixed"
+            # (usually wrongly). List it so a real one can be pinned with a title mapping.
+            for lib in libraries:
+                idx = self._index.get(lib.title)
+                if not idx:
+                    continue
+                others = [r for r in idx.rows if norm in r["names"]]
+                if others:
+                    found = ", ".join(f"'{r['title']}' ({r['year']})" for r in others[:3])
+                    self._note("SAME TITLE, OTHER YEAR (not matched)",
+                               f"{label} -> {lib.title} has {found}. If it is the same title, add a "
+                               f"title mapping \"{title} ({year})\": \"{others[0]['title']} ({others[0]['year']})\"")
+
+        result = items or None
+        with self._cache_lock:
+            self._match_cache[cache_key] = result
+        return result
     
     def find_collection(self, libraries: List, title: str) -> Optional[List]:
         """Find collection in library by title.
@@ -322,6 +447,8 @@ class PlexService:
         Returns:
             Number of items successfully processed.
         """
+        from .upload_state import UploadState
+        state = UploadState()
         count = 0
         for item in items:
             # If this is a show, also reset all its labeled seasons and episodes
@@ -329,7 +456,9 @@ class PlexService:
                 count += self._reset_show_and_children(item)
             else:
                 count += self._reset_single_item(item)
-        
+            # The next bulk run must upload this item's images again
+            state.forget_item(item.ratingKey)
+
         return count
     
     def _reset_show_and_children(self, show) -> int:

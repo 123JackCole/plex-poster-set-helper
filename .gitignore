@@ -4,3 +4,6 @@ tempCodeRunnerFile.py
 build/
 !dist/*.zip
 debug.log
+logs/
+upload_state.json
+mismatch_report.txt

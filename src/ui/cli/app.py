@@ -29,6 +29,8 @@ class PlexPosterCLI:
         self.plex_service: PlexService = None
         self.upload_service: PosterUploadService = None
         self.scraper_factory: ScraperFactory = None
+        self.dry_run = False   # set by main.py --dry-run: match and log, no Plex writes
+        self.force = False     # set by main.py --force: ignore upload_state.json
         
         # Initialize handlers
         self.url_handler = URLHandler(self)
@@ -64,9 +66,9 @@ class PlexPosterCLI:
             else:
                 print("Invalid choice. Please select an option between 1 and 7.")
 
-    def process_bulk_file(self, file_path: str):
+    def process_bulk_file(self, file_path: str, limit: int = 0):
         """Process a bulk file."""
-        self.url_handler.process_bulk_file(file_path)
+        self.url_handler.process_bulk_file(file_path, limit=limit)
 
     def process_url(self, url: str):
         """Process a single URL."""
@@ -120,7 +122,7 @@ class PlexPosterCLI:
                 sys.exit(1)
         
         if not self.upload_service:
-            self.upload_service = PosterUploadService(self.plex_service)
+            self.upload_service = PosterUploadService(self.plex_service, dry_run=self.dry_run, force=self.force)
         
         if not self.scraper_factory:
             self.scraper_factory = ScraperFactory(self.config, use_playwright=True)

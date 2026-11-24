@@ -31,6 +31,22 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+import re
+
+
+class _RedactFilter(logging.Filter):
+    """Mask Plex tokens in log records (URLs, headers, query strings)."""
+    _pattern = re.compile(r'(X-Plex-Token[=:]\s*|token[=:]\s*["\']?)[A-Za-z0-9_\-]{8,}', re.IGNORECASE)
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        redacted = self._pattern.sub(r'\1<redacted>', msg)
+        if redacted != msg:
+            record.msg, record.args = redacted, None
+        return True
 
 
 class AppLogger:
@@ -64,6 +80,11 @@ class AppLogger:
         
         # Prevent duplicate handlers
         if AppLogger._logger.handlers:
+            for handler in AppLogger._logger.handlers:
+                try:
+                    handler.close()
+                except Exception:
+                    pass
             AppLogger._logger.handlers.clear()
         
         # Determine log file path
@@ -117,7 +138,42 @@ class AppLogger:
         console_handler.setLevel(logging.INFO)  # Only show INFO and above in console
         console_handler.setFormatter(console_formatter)
         AppLogger._logger.addHandler(console_handler)
-    
+
+        # Never write a Plex token to a log or the console
+        for handler in AppLogger._logger.handlers:
+            handler.addFilter(_RedactFilter())
+
+    def start_run_log(self, prefix: str = "run", keep: int = 12) -> str:
+        """Send file logging to a new dated file in logs/ and prune old ones.
+
+        Args:
+            prefix: File name prefix (e.g. "run" or "dryrun").
+            keep: How many files with this prefix to keep.
+
+        Returns:
+            Absolute path of the new log file.
+        """
+        try:
+            from ..utils.helpers import get_exe_dir
+            base = get_exe_dir()
+        except Exception:
+            base = os.getcwd()
+        log_dir = os.path.join(base, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, f"{prefix}-{datetime.now().strftime('%Y-%m-%d_%H%M%S')}.log")
+        self._setup_logger(path)
+        old = sorted(f for f in os.listdir(log_dir) if f.startswith(prefix + "-") and f.endswith(".log"))
+        for name in old[:-keep]:
+            try:
+                os.remove(os.path.join(log_dir, name))
+            except OSError:
+                pass
+        return path
+
+    @property
+    def log_file_path(self) -> Optional[str]:
+        return AppLogger._log_file_path
+
     def configure(self, log_file: str = "debug.log", log_level: int = logging.DEBUG):
         """Reconfigure the logger with new settings.
         

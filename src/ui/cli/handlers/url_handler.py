@@ -4,6 +4,8 @@ from .base_handler import BaseHandler
 from ....utils.helpers import get_exe_dir
 from ....utils.text_utils import is_comment
 import os
+import shutil
+import time
 
 class URLHandler(BaseHandler):
     """Handler for URL processing operations."""
@@ -68,9 +70,10 @@ class URLHandler(BaseHandler):
             
             # Process all posters
             all_posters = collection_posters + movie_posters + show_posters
-            for poster in all_posters:
-                self.upload_service.process_poster(poster)
-            
+            self.upload_service.process_posters(all_posters)
+            for line in self.upload_service.summary_lines():
+                self.logger.info(line)
+
             self.logger.info(f"Successfully completed processing: {url}")
             print(f"\nCompleted processing: {url}")
         
@@ -78,12 +81,18 @@ class URLHandler(BaseHandler):
             self.logger.exception(f"Error processing URL {url}: {str(e)}")
             print(f"Error processing URL: {str(e)}")
             
-    def process_bulk_file(self, file_path: str, concurrent: bool = True):
-        """Process bulk import file.
-        
+    def process_bulk_file(self, file_path: str, concurrent: bool = True, limit: int = 0):
+        """Process bulk import file in two phases.
+
+        Phase 1 scrapes every URL (concurrently, max_workers). Phase 2 matches
+        and uploads everything in one pass: each Plex target gets the image from
+        the LAST line of the file that covers it, unchanged images are skipped,
+        and all Plex writes go through one paced gate.
+
         Args:
             file_path: Path to bulk import file.
-            concurrent: Whether to use concurrent processing (default True).
+            concurrent: Whether to scrape concurrently (default True).
+            limit: Only process the first N URLs (0 = all).
         """
         # Convert relative path to absolute for cross-platform compatibility
         if not os.path.isabs(file_path):
@@ -95,7 +104,7 @@ class URLHandler(BaseHandler):
             return
         
         try:
-            with open(file_path, 'r', encoding='utf-8') as file:
+            with open(file_path, 'r', encoding='utf-8-sig') as file:
                 urls = file.readlines()
             
             valid_urls = []
@@ -105,117 +114,104 @@ class URLHandler(BaseHandler):
                     valid_urls.append(url)
             
             if not valid_urls:
-                print("No valid URLs found in file.")
+                self.logger.warning("No valid URLs found in file.")
                 return
-            
+            if limit:
+                valid_urls = valid_urls[:limit]
+
             total_urls = len(valid_urls)
             max_workers = getattr(self.config, 'max_workers', 3)
-            
-            print(f"\nProcessing {total_urls} URLs from {file_path}...")
-            
+
+            self.logger.info(f"Processing {total_urls} URLs from {file_path}")
+
+            # Phase 1: scrape
+            started = time.monotonic()
+            results = {}
             if concurrent and total_urls > 1:
-                print(f"Using {max_workers} concurrent workers for parallel processing\n")
-                self._process_urls_concurrent(valid_urls, max_workers)
+                self.logger.info(f"Phase 1: scraping with {max_workers} concurrent workers")
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = {executor.submit(self._scrape_one, i, url): (i, url)
+                               for i, url in enumerate(valid_urls, 1)}
+                    for done, future in enumerate(as_completed(futures), 1):
+                        i, url = futures[future]
+                        results[i] = future.result()
+                        self._log_scrape(done, total_urls, url, results[i])
             else:
-                print("Using sequential processing\n")
-                self._process_urls_sequential(valid_urls)
-            
-            print("\nBulk import completed.")
-        
+                self.logger.info("Phase 1: scraping sequentially")
+                for i, url in enumerate(valid_urls, 1):
+                    results[i] = self._scrape_one(i, url)
+                    self._log_scrape(i, total_urls, url, results[i])
+            scrape_seconds = time.monotonic() - started
+
+            # Phase 2: match + upload, in file order (later lines win)
+            all_posters = [p for i in sorted(results) for p in results[i][0]]
+            self.logger.info(f"Phase 1 done in {scrape_seconds / 60:.1f} min: {len(all_posters)} posters. "
+                             f"Phase 2: matching and uploading")
+            self.upload_service.process_posters(all_posters)
+
+            failed = [valid_urls[i - 1] for i in sorted(results) if results[i][1]]
+            self.logger.info("=" * 60)
+            self.logger.info(f"Bulk import completed in {(time.monotonic() - started) / 60:.1f} min "
+                             f"(scraping {scrape_seconds / 60:.1f} min)")
+            self.logger.info(f"URLs: {total_urls}, failed to scrape: {len(failed)}")
+            for url in failed:
+                self.logger.info(f"  failed: {url}")
+            for line in self.upload_service.summary_lines():
+                self.logger.info(line)
+            self._write_report()
+
         except FileNotFoundError:
-            print(f"File not found: {file_path}")
+            self.logger.error(f"File not found: {file_path}")
+
+    def _scrape_one(self, order: int, url: str):
+        """Scrape one URL. Returns (posters, error or None)."""
+        try:
+            movie_posters, show_posters, collection_posters = self.scraper_factory.scrape_url(
+                url, should_process_item=self.should_process_item)
+            posters = collection_posters + movie_posters + show_posters
+            for p in posters:
+                p.order = order
+            return posters, None
         except Exception as e:
-            print(f"Error reading file: {str(e)}")
-            
-    def should_process_item(self, title, year=None):
+            self.logger.exception(f"Error scraping {url}: {e}")
+            return [], str(e)
+
+    def _log_scrape(self, done: int, total: int, url: str, result):
+        posters, error = result
+        if error:
+            self.logger.error(f"✗ [{done}/{total}] {url}: {error}")
+        else:
+            self.logger.info(f"✓ [{done}/{total}] {url}: {len(posters)} posters")
+
+    def _write_report(self):
+        log_path = self.logger.log_file_path or ""
+        base = os.path.splitext(os.path.basename(log_path))[0] if log_path else "run"
+        report_dir = os.path.dirname(log_path) if log_path else get_exe_dir()
+        report = os.path.join(report_dir, f"{base}-mismatch_report.txt")
+        try:
+            self.upload_service.write_report(report)
+            shutil.copyfile(report, os.path.join(get_exe_dir(), "mismatch_report.txt"))
+            self.logger.info(f"Match report: {report}")
+        except Exception as e:
+            self.logger.error(f"Could not write match report: {e}")
+
+    def should_process_item(self, title, year=None, kind=None, tmdb_id=None):
         """Callback function to check if a title is in the library.
         If the title is not found, we can skip the entire MediUX set to save time.
-        
+
         Args:
             title: Title to check.
             year: Optional year to check.
+            kind: "show" or "movie" when known.
+            tmdb_id: TMDb id from the set, when known.
         """
         plex_service = self.app.plex_service
-        all_libraries = plex_service.movie_libraries + plex_service.tv_libraries
-        
-        results = plex_service.find_in_library(all_libraries, title, year)
+        if kind == "show":
+            libraries = plex_service.tv_libraries
+        elif kind == "movie":
+            libraries = plex_service.movie_libraries
+        else:
+            libraries = plex_service.movie_libraries + plex_service.tv_libraries
+
+        results = plex_service.find_in_library(libraries, title, year, tmdb_id=tmdb_id)
         return results is not None
-            
-    def _process_urls_sequential(self, urls: List[str]):
-        """Process URLs sequentially.
-        
-        Args:
-            urls: List of URLs to process.
-        """
-        for i, url in enumerate(urls, 1):
-            print(f"[{i}/{len(urls)}] Processing: {url}")
-            
-            try:
-                movie_posters, show_posters, collection_posters = self.scraper_factory.scrape_url(url, should_process_item=self.should_process_item)
-                
-                # Process all posters
-                all_posters = collection_posters + movie_posters + show_posters
-                for poster in all_posters:
-                    self.upload_service.process_poster(poster)
-                
-                print(f"✓ Completed: {url}")
-            
-            except Exception as e:
-                print(f"✗ Error processing {url}: {str(e)}")
-                
-    def _process_urls_concurrent(self, urls: List[str], max_workers: int):
-        """Process URLs concurrently using thread pool.
-        
-        Args:
-            urls: List of URLs to process.
-            max_workers: Maximum number of concurrent workers.
-        """
-        total_urls = len(urls)
-        completed = 0
-        total_posters = 0
-        
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_url = {
-                executor.submit(self._scrape_and_upload_url, url, should_process_item=self.should_process_item): url 
-                for url in urls
-            }
-            
-            for future in as_completed(future_to_url):
-                url = future_to_url[future]
-                completed += 1
-                
-                try:
-                    poster_count, error = future.result()
-                    
-                    if error:
-                        print(f"✗ [{completed}/{total_urls}] Error: {error}")
-                    else:
-                        total_posters += poster_count
-                        print(f"✓ [{completed}/{total_urls}] Completed {url} - Uploaded {poster_count} posters")
-                
-                except Exception as e:
-                    print(f"✗ [{completed}/{total_urls}] Exception processing {url}: {str(e)}")
-        
-        print(f"\n📊 Total: {total_posters} posters uploaded from {total_urls} URLs")
-        
-    def _scrape_and_upload_url(self, url: str, should_process_item=None):
-        """Scrape and upload posters from a single URL (thread-safe).
-        
-        Args:
-            url: URL to process.
-            
-        Returns:
-            Tuple of (poster_count, error_message or None)
-        """
-        try:
-            movie_posters, show_posters, collection_posters = self.scraper_factory.scrape_url(url, should_process_item=should_process_item)
-            
-            # Process all posters
-            all_posters = collection_posters + movie_posters + show_posters
-            for poster in all_posters:
-                self.upload_service.process_poster(poster)
-            
-            return (len(all_posters), None)
-        
-        except Exception as e:
-            return (0, f"{url} - {str(e)}")

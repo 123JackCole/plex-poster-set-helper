@@ -18,6 +18,7 @@ class Config:
     title_mappings: Dict[str, str] = None
     max_workers: int = 3
     log_file: str = "debug.log"  # Path to log file
+    plex_write_interval: float = 1.0  # Minimum seconds between Plex writes (uploads, label edits), shared by all workers
     # Scraper delay settings
     scraper_min_delay: float = 0.1  # Minimum delay between requests (seconds)
     scraper_max_delay: float = 0.5  # Maximum delay between requests (seconds)

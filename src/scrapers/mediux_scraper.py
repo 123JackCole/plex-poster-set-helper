@@ -12,6 +12,23 @@ from ..utils.helpers import parse_string_to_dict
 from .base_scraper import BaseScraper
 
 
+def _tmdb_id(entry):
+    """MediUX ids for shows/movies are TMDb ids."""
+    try:
+        value = (entry or {}).get("id")
+        return str(value) if value not in (None, "") else None
+    except Exception:
+        return None
+
+
+def _call_check(callback, title, year, kind, tmdb_id):
+    """Call should_process_item; older callbacks only take (title, year)."""
+    try:
+        return callback(title, year, kind=kind, tmdb_id=tmdb_id)
+    except TypeError:
+        return callback(title, year)
+
+
 class MediuxScraper(BaseScraper):
     """Scraper for MediUX website."""
     
@@ -188,8 +205,9 @@ class MediuxScraper(BaseScraper):
                     check_year = int(data_dict["set"]["show"]["first_air_date"][:4])
                 except:
                     check_year = None
-                    
-                if not should_process_item(check_title, check_year):
+
+                if not _call_check(should_process_item, check_title, check_year, "show",
+                                   _tmdb_id(data_dict["set"]["show"])):
                     should_skip = True
 
             # If the set is for ONE movie and you don't own it, skip it.
@@ -199,8 +217,9 @@ class MediuxScraper(BaseScraper):
                     check_year = int(data_dict["set"]["movie"]["release_date"][:4])
                 except:
                     check_year = None
-                    
-                if not should_process_item(check_title, check_year):
+
+                if not _call_check(should_process_item, check_title, check_year, "movie",
+                                   _tmdb_id(data_dict["set"]["movie"])):
                     should_skip = True
 
             if should_skip:
@@ -305,7 +324,8 @@ class MediuxScraper(BaseScraper):
             episode=episode,
             url=poster_url,
             year=year,
-            source="mediux"
+            source="mediux",
+            tmdb_id=_tmdb_id(data_dict["set"]["show"])
         )
     
     def _parse_movie_data(self, data: dict, data_dict: dict, base_url: str, quality_suffix: str) -> PosterInfo:
@@ -322,29 +342,35 @@ class MediuxScraper(BaseScraper):
         """
         title = "Untitled"
         year = None
-        
+        tmdb_id = None
+
         if data.get("movie_id"):
             if data_dict["set"].get("movie"):
                 title = data_dict["set"]["movie"]["title"]
                 year = int(data_dict["set"]["movie"]["release_date"][:4])
+                tmdb_id = _tmdb_id(data_dict["set"]["movie"])
             elif data_dict["set"].get("collection"):
                 movie_id = data["movie_id"]["id"]
                 movies = data_dict["set"]["collection"]["movies"]
                 movie_data = [movie for movie in movies if movie["id"] == movie_id][0]
                 title = movie_data["title"]
                 year = int(movie_data["release_date"][:4])
+                tmdb_id = _tmdb_id(movie_data)
         elif data.get("collection_id"):
             title = data_dict["set"]["collection"]["collection_name"]
             year = None  # Collections don't have years
-        
+
         image_stub = data["id"]
         poster_url = f"{base_url}{image_stub}{quality_suffix}"
-        
+
         return PosterInfo(
             title=title,
             year=year,
             url=poster_url,
-            source="mediux"
+            source="mediux",
+            tmdb_id=tmdb_id,
+            # Movie/collection backdrops used to be uploaded as the poster
+            backdrop=data.get("fileType") == "backdrop"
         )
     
     def _check_filter(self, file_type: str) -> bool:

@@ -1,16 +1,39 @@
-import time
-import requests
-import tempfile
+"""Download posters and upload them to Plex.
+
+Flow for a batch of posters (process_posters):
+  1. resolve each poster to Plex items (PlexService.find_in_library / find_collection);
+  2. de-duplicate per Plex target: when several sets cover the same item, the one
+     from the later line of the bulk file wins (poster.order), so each target gets
+     at most one upload per run;
+  3. skip a target whose image URL equals the one uploaded last time
+     (upload_state.json), unless force=True;
+  4. upload through the shared PlexWriteGate (one write at a time, paced, retried
+     when Plex is busy) and make sure the show/movie/collection carries the app's
+     labels -- at most one label write per item per run, none when already set.
+"""
+
 import os
+import tempfile
 import threading
+from collections import Counter
+
+import requests
+
+from ..core.logger import get_logger
 from ..core.models import PosterInfo
+from .plex_writer import PlexWriteGate
+from .upload_state import UploadState
+
+MAIN_LABEL = "plex_poster_set_helper"
+SOURCE_LABELS = ("plex_poster_set_helper_mediux", "plex_poster_set_helper_posterdb")
 
 
 class PosterUploadService:
     """Service for downloading and uploading posters to Plex."""
-    
-    def __init__(self, plex_service):
+
+    def __init__(self, plex_service, dry_run: bool = False, force: bool = False):
         self.plex_service = plex_service
+        self.logger = get_logger()
         self.session = requests.Session()
         # Add headers to mimic a real browser
         self.session.headers.update({
@@ -23,286 +46,256 @@ class PosterUploadService:
             'Sec-Fetch-Mode': 'no-cors',
             'Sec-Fetch-Site': 'same-origin',
         })
-        self._item_cache = {}
-        self._cache_lock = threading.Lock()
-        
-    def _get_cached_item(self, title, year, search_func, *args):
-        """Helper to avoid hitting Plex API for the same item repeatedly."""
-        cache_key = f"{title}_{year if year else 'None'}_{search_func.__name__}"
-        
-        with self._cache_lock:
-            if cache_key not in self._item_cache:
-                self._item_cache[cache_key] = search_func(*args)
-        
-        return self._item_cache[cache_key]
-    
-    def _download_image(self, url: str) -> str | None:
-        """
-        Download image to a temporary file.
-        
-        Args:
-            url: Image URL to download
-            
-        Returns:
-            Path to temporary file, or None if download failed
-        """
+        config = getattr(plex_service, "config", None)
+        interval = getattr(config, "plex_write_interval", 1.0) if config else 1.0
+        self.dry_run = dry_run
+        self.force = force
+        self.gate = PlexWriteGate(interval=interval, dry_run=dry_run)
+        self.state = UploadState()
+        self.stats = Counter()
+        self.missing_targets = Counter()   # (library, show title) -> count of seasons/episodes not in Plex
+        self._lock = threading.Lock()
+        self._labelled = set()             # ratingKeys whose labels were checked this run
+        self._collection_cache = {}
+        self._seasons = {}                 # show ratingKey -> {index: season}
+        self._episodes = {}                # season ratingKey -> {index: episode}
+
+    # ------------------------------------------------------------------ resolve
+    def _resolve(self, poster: PosterInfo):
+        ps = self.plex_service
+        if poster.is_collection():
+            libraries = ps.movie_libraries + ps.tv_libraries
+            with self._lock:
+                if poster.title in self._collection_cache:
+                    return self._collection_cache[poster.title]
+            found = ps.find_collection(libraries, poster.title)
+            with self._lock:
+                self._collection_cache[poster.title] = found
+            return found
+        libraries = ps.movie_libraries if poster.is_movie() else ps.tv_libraries
+        return ps.find_in_library(libraries, poster.title, poster.year, tmdb_id=poster.tmdb_id)
+
+    @staticmethod
+    def _is_art(poster: PosterInfo) -> bool:
+        return bool(getattr(poster, "backdrop", False)) or poster.season == "Backdrop"
+
+    @staticmethod
+    def _target_parts(poster: PosterInfo):
+        """(season, episode) part of the state key; None for show/movie level."""
+        if not poster.is_tv_show():
+            return None, None
+        if poster.episode is not None and isinstance(poster.episode, int):
+            return poster.season, poster.episode
+        if isinstance(poster.season, int):
+            return poster.season, None
+        return None, None
+
+    # ------------------------------------------------------------------ targets
+    def _season(self, show, index):
+        with self._lock:
+            seasons = self._seasons.get(show.ratingKey)
+        if seasons is None:
+            seasons = {s.index: s for s in show.seasons()}
+            with self._lock:
+                self._seasons[show.ratingKey] = seasons
+        return seasons.get(index)
+
+    def _episode(self, season, index):
+        with self._lock:
+            episodes = self._episodes.get(season.ratingKey)
+        if episodes is None:
+            episodes = {e.index: e for e in season.episodes()}
+            with self._lock:
+                self._episodes[season.ratingKey] = episodes
+        return episodes.get(index)
+
+    def _get_target(self, item, poster: PosterInfo):
+        season_no, episode_no = self._target_parts(poster)
+        if season_no is None:
+            return item
         try:
-            print(f"⬇ Downloading image from: {url}")
+            season = self._season(item, season_no)
+            if season is None or episode_no is None:
+                return season
+            return self._episode(season, episode_no)
+        except Exception as e:
+            self.logger.warning(f"Could not read seasons/episodes of '{item.title}': {e}")
+            return None
+
+    @staticmethod
+    def _describe(item, poster: PosterInfo) -> str:
+        lib = getattr(item, "librarySectionTitle", "?")
+        text = f"{lib}: {item.title}"
+        season_no, episode_no = PosterUploadService._target_parts(poster)
+        if episode_no is not None:
+            text += f" S{season_no}E{episode_no}"
+        elif season_no is not None:
+            text += f" Season {season_no}"
+        if PosterUploadService._is_art(poster):
+            text += " (backdrop)"
+        return text
+
+    # ------------------------------------------------------------------ labels
+    def _ensure_labels(self, item, source: str):
+        """Make sure the matched show/movie/collection carries the app's labels.
+
+        Seasons and episodes are not labelled: the reset tools find items by the
+        show/movie label and reset their children from there.
+        """
+        with self._lock:
+            if item.ratingKey in self._labelled:
+                return
+            self._labelled.add(item.ratingKey)
+        try:
+            current = [t.tag for t in (item.labels or [])]
+        except Exception:
+            return  # item type without labels
+        current_cf = {t.casefold() for t in current}
+        wanted = [MAIN_LABEL, f"{MAIN_LABEL}_{source}"]
+        missing = [w for w in wanted if w.casefold() not in current_cf]
+        stale = [t for t in current
+                 if t.casefold() in SOURCE_LABELS and t.casefold() != wanted[1].casefold()]
+        if not missing and not stale:
+            self.stats["labels_already_set"] += 1
+            return
+        desc = f"{getattr(item, 'librarySectionTitle', '?')}: {item.title}"
+        try:
+            if missing:   # one PUT: current labels + missing
+                self.gate.write("label", f"{desc} +{missing}", item.addLabel, missing)
+            if stale:     # only when an item switches source (mediux <-> posterdb)
+                self.gate.write("label", f"{desc} -{stale}", item.removeLabel, stale)
+        except Exception as e:
+            self.logger.error(f"✗ Could not update labels on {desc}: {e}")
+
+    # ------------------------------------------------------------------ io
+    def _download_image(self, url: str):
+        try:
             response = self.session.get(url, timeout=30)
             response.raise_for_status()
-            
-            # Create temporary file with proper suffix
             suffix = '.jpg'
             if url.lower().endswith('.png'):
                 suffix = '.png'
             elif url.lower().endswith('.webp'):
                 suffix = '.webp'
-            
-            # Create temporary file (delete=False so we can use it)
             temp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            temp_path = temp_file.name
-            
-            # Write the image data
             temp_file.write(response.content)
             temp_file.close()
-            
-            # Verify file was written
-            if os.path.exists(temp_path):
-                file_size = os.path.getsize(temp_path)
-                print(f"✓ Successfully downloaded image ({file_size:,} bytes) to {os.path.basename(temp_path)}")
-                return temp_path
-            else:
-                print(f"✗ Failed to create temporary file")
-                return None
-                
+            return temp_file.name
         except Exception as e:
-            print(f"✗ Error downloading image: {str(e)}")
+            self.logger.error(f"✗ Error downloading image {url}: {e}")
             return None
-    
-    def _cleanup_temp_file(self, filepath: str):
-        """Delete temporary file after a small delay to ensure Plex has processed it."""
+
+    @staticmethod
+    def _cleanup_temp_file(filepath: str):
         try:
             if filepath and os.path.exists(filepath):
-                # Give Plex a moment to process the file
-                time.sleep(0.1)
                 os.remove(filepath)
-                print(f"🗑 Cleaned up temporary file: {os.path.basename(filepath)}")
-        except Exception as e:
-            print(f"⚠ Warning: Could not delete temporary file {filepath}: {str(e)}")
-    
-    def _rate_limit(self, source: str):
-        """Apply rate limiting based on source."""
-        if source == 'mediux':
-            time.sleep(1)
-        elif source == 'posterdb':
-            time.sleep(0.5)
-    
-    def _add_label(self, item, label: str):
-        """Add a label to a Plex item.
-        
-        Args:
-            item: Plex item (movie, show, season, episode, or collection)
-            label: Label string to add
-        """
-        try:
-            item.addLabel(label)
-        except Exception as e:
-            # Silently fail if labels aren't supported or there's an error
-            pass
-    
-    def _add_source_labels(self, item, source: str):
-        """Add both main label and source-specific label.
-        Remove old source labels to prevent duplicates.
-        
-        Args:
-            item: Plex item to label
-            source: Source of the poster (mediux, posterdb, etc.)
-        """
-        # Remove ALL old source labels first to prevent duplicates
-        try:
-            # List of all possible source labels (Plex capitalizes them)
-            all_source_labels = [
-                'Plex_poster_set_helper_mediux',
-                'Plex_poster_set_helper_posterdb'
-            ]
-            
-            # Remove ALL source-specific labels
-            for old_label in all_source_labels:
-                try:
-                    item.removeLabel(old_label)
-                except Exception:
-                    # Label might not exist, that's fine
-                    pass
         except Exception:
-            # Silently fail if there's an error
             pass
-        
-        # Add the main label and new source-specific label
-        self._add_label(item, 'plex_poster_set_helper')
-        self._add_label(item, f'plex_poster_set_helper_{source}')
-    
-    def upload_movie_poster(self, poster: PosterInfo):
-        """Upload poster to a movie."""
 
-        libraries = self.plex_service.movie_libraries    
-        movie_items = self._get_cached_item(poster.title, poster.year, self.plex_service.find_in_library, libraries, poster.title, poster.year)
-        if not movie_items:
-            print(f'Movie {poster.title} not found, skipping.')
-            return
-        
-        # Download the image first
-        image_path = self._download_image(poster.url)
-        if not image_path:
-            print(f'Unable to download poster for {poster.title}')
-            return
-        
-        try:
-            for movie_item in movie_items:
-                try:
-                    # Read file and upload via Plex API
-                    with open(image_path, 'rb') as img_file:
-                        movie_item.uploadPoster(filepath=image_path)
-                    # Add label to track posters uploaded by this app
-                    self._add_source_labels(movie_item, poster.source)
-                    print(f'✓ Uploaded art for {poster.title} in {movie_item.librarySectionTitle} library.')
-                    self._rate_limit(poster.source)
-                except Exception as e:
-                    print(f'✗ Unable to upload art for {poster.title} in {movie_item.librarySectionTitle} library: {str(e)}')
-        finally:
-            # Clean up temporary file
-            self._cleanup_temp_file(image_path)
-    
-    def upload_collection_poster(self, poster: PosterInfo):
-        """Upload poster to a collection."""
+    # ------------------------------------------------------------------ main
+    def process_posters(self, posters):
+        """Resolve, de-duplicate (later bulk-file line wins) and upload a batch."""
+        plan = {}
+        for poster in sorted(posters, key=lambda p: getattr(p, "order", 0)):
+            self.stats["posters_scraped"] += 1
+            items = self._resolve(poster)
+            if not items:
+                self.stats["posters_without_plex_match"] += 1
+                continue
+            season_no, episode_no = self._target_parts(poster)
+            for item in items:
+                key = UploadState.key(item.ratingKey, season_no, episode_no, self._is_art(poster))
+                if key in plan:
+                    self.stats["duplicates_dropped"] += 1
+                    old = plan[key][0]
+                    self.logger.debug(f"DUPLICATE {self._describe(item, poster)}: {old.url} (order {old.order}) "
+                                      f"replaced by {poster.url} (order {poster.order})")
+                plan[key] = (poster, item)
 
-        libraries = self.plex_service.movie_libraries + self.plex_service.tv_libraries
-        collection_items = self._get_cached_item(poster.title, None, self.plex_service.find_collection, libraries, poster.title)
-        if not collection_items:
-            print(f'Collection {poster.title} not found, skipping.')
-            return
-        
-        # Download the image first
-        image_path = self._download_image(poster.url)
-        if not image_path:
-            print(f'Unable to download poster for {poster.title}')
-            return
-        
-        try:
-            for collection in collection_items:
-                try:
-                    # Read file and upload via Plex API
-                    with open(image_path, 'rb') as img_file:
-                        collection.uploadPoster(filepath=image_path)
-                    # Add label to track posters uploaded by this app
-                    self._add_source_labels(collection, poster.source)
-                    print(f'✓ Uploaded art for {poster.title} in {collection.librarySectionTitle} library.')
-                    self._rate_limit(poster.source)
-                except Exception as e:
-                    print(f'✗ Unable to upload art for {poster.title} in {collection.librarySectionTitle} library: {str(e)}')
-        finally:
-            # Clean up temporary file
-            self._cleanup_temp_file(image_path)
-    
-    def _get_tv_upload_target(self, tv_show, poster: PosterInfo):
-        """Determine the correct upload target for TV show poster.
-        
-        Returns:
-            Upload target object or None if target not found.
-        """
-        # Episode thumbnails (title cards)
-        if poster.episode is not None and isinstance(poster.episode, int):
-            try:
-                season_obj = tv_show.season(season=poster.season)
-                episode_obj = season_obj.episode(episode=poster.episode)
-                return episode_obj
-            except Exception as e:
-                print(f"⚠ Could not find S{poster.season}E{poster.episode}: {str(e)}")
-                return None  # Don't fallback to show level
-        
-        # Season posters (season is int, episode is "Cover")
-        if isinstance(poster.season, int) and poster.episode == "Cover":
-            try:
-                return tv_show.season(season=poster.season)
-            except Exception as e:
-                print(f"⚠ Could not find season {poster.season}: {str(e)}")
-                return None
-        
-        # Show poster (season is "Cover")
-        if poster.season == "Cover":
-            return tv_show
-        
-        # Backdrop
-        if poster.season == "Backdrop":
-            return tv_show
-        
-        # If we have a season number but no episode info, treat as season poster
-        if isinstance(poster.season, int):
-            try:
-                return tv_show.season(season=poster.season)
-            except Exception as e:
-                print(f"⚠ Could not find season {poster.season}: {str(e)}")
-                return None
-        
-        # Default to show
-        return tv_show
-    
-    def upload_tv_poster(self, poster: PosterInfo):
-        """Upload poster to a TV show or season."""
-        
-        libraries = self.plex_service.tv_libraries
-        tv_shows = self._get_cached_item(poster.title, poster.year, self.plex_service.find_in_library, libraries, poster.title, poster.year)
-        if not tv_shows:
-            print(f'TV show {poster.title} not found, skipping.')
-            return
-        
-        # Download the image first
-        image_path = self._download_image(poster.url)
-        if not image_path:
-            print(f'Unable to download poster for {poster.title}')
-            return
-        
-        try:
-            for tv_show in tv_shows:
-                try:
-                    upload_target = self._get_tv_upload_target(tv_show, poster)
-                    
-                    # Skip if target not found
-                    if upload_target is None:
-                        print(f"⊘ Skipping upload - target not found in Plex")
-                        continue
-                    
-                    # Determine what we're uploading to
-                    if poster.episode is not None and isinstance(poster.episode, int):
-                        target_desc = f"{poster.title} S{poster.season}E{poster.episode}"
-                    elif isinstance(poster.season, int):
-                        target_desc = f"{poster.title} Season {poster.season}"
-                    elif poster.season == "Backdrop":
-                        target_desc = f"{poster.title} (backdrop)"
-                    else:
-                        target_desc = f"{poster.title} (show poster)"
-                    
-                    # Read file and upload via Plex API
-                    with open(image_path, 'rb') as img_file:
-                        if poster.season == "Backdrop":
-                            upload_target.uploadArt(filepath=image_path)
-                        else:
-                            upload_target.uploadPoster(filepath=image_path)
-                    
-                    # Add label to track posters uploaded by this app
-                    self._add_source_labels(upload_target, poster.source)
-                    print(f"✓ Uploaded art for {target_desc}")
-                    self._rate_limit(poster.source)
-                except Exception as e:
-                    print(f"✗ Unable to upload poster: {str(e)}")
-        finally:
-            # Clean up temporary file
-            self._cleanup_temp_file(image_path)
-    
+        for key, (poster, item) in plan.items():
+            self._apply(key, poster, item)
+        self.state.save()
+
     def process_poster(self, poster: PosterInfo):
-        """Process a poster and upload it to the appropriate library."""
-        if poster.is_collection():
-            self.upload_collection_poster(poster)
-        elif poster.is_movie():
-            self.upload_movie_poster(poster)
-        elif poster.is_tv_show():
-            self.upload_tv_poster(poster)
+        """Process a single poster (GUI / single URL)."""
+        self.process_posters([poster])
+
+    def _apply(self, key, poster: PosterInfo, item):
+        desc = self._describe(item, poster)
+        if not self.force and self.state.is_current(key, poster.url):
+            self.stats["unchanged_skipped"] += 1
+            self.logger.debug(f"UNCHANGED {desc}")
+            return
+
+        target = self._get_target(item, poster)
+        if target is None:
+            self.stats["target_not_in_plex"] += 1
+            with self._lock:
+                self.missing_targets[(getattr(item, "librarySectionTitle", "?"), item.title)] += 1
+            self.logger.debug(f"NOT IN PLEX {desc}")
+            return
+
+        art = self._is_art(poster)
+        if self.dry_run:
+            self.gate.write("upload", desc, None)
+            self.stats["would_upload"] += 1
+            self._ensure_labels(item, poster.source)
+            return
+
+        image_path = self._download_image(poster.url)
+        if not image_path:
+            self.stats["download_failed"] += 1
+            return
+        try:
+            upload = target.uploadArt if art else target.uploadPoster
+            self.gate.write("upload", desc, upload, filepath=image_path)
+            self.state.record(key, poster.url, desc)
+            self.stats["uploaded"] += 1
+            self.logger.info(f"✓ Uploaded {'backdrop' if art else 'poster'}: {desc}")
+            self._ensure_labels(item, poster.source)
+        except Exception as e:
+            self.stats["upload_failed"] += 1
+            self.logger.error(f"✗ Upload failed for {desc}: {e}")
+        finally:
+            self._cleanup_temp_file(image_path)
+
+    # ------------------------------------------------------------------ report
+    def summary_lines(self):
+        ps = self.plex_service
+        s, g = self.stats, self.gate.stats
+        lines = [
+            f"Mode: {'DRY RUN (no Plex writes)' if self.dry_run else 'live'}{' + force' if self.force else ''}",
+            f"Posters scraped: {s['posters_scraped']}, without a Plex match: {s['posters_without_plex_match']}",
+            f"Title lookups by method: {dict(ps.match_stats)}",
+            f"Plex targets: duplicates dropped {s['duplicates_dropped']}, unchanged skipped {s['unchanged_skipped']}, "
+            f"season/episode not in Plex {s['target_not_in_plex']}",
+            f"Uploads: done {s['uploaded']}, would upload {s['would_upload']}, failed {s['upload_failed']}, "
+            f"download failed {s['download_failed']}",
+            f"Labels: already set {s['labels_already_set']}, writes {g['label']}, would write {g['would_label']}",
+            f"Plex writes: {g['plex_writes']}, busy errors {g['busy_errors']}, retries {g['retries']}, "
+            f"gave up {g['gave_up']}",
+        ]
+        return lines
+
+    def write_report(self, path: str):
+        notes = {}
+        for category, text in self.plex_service.match_notes:
+            notes.setdefault(category, []).append(text)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("Plex Poster Set Helper - match report\n\n")
+            for line in self.summary_lines():
+                f.write(line + "\n")
+            order = ["AMBIGUOUS (skipped)", "SAME TITLE, OTHER YEAR (not matched)", "TITLE AFTER GUID MISS",
+                     "MATCHED IN SEVERAL LIBRARIES", "YEAR +-1", "FUZZY"]
+            for category in order + sorted(set(notes) - set(order)):
+                rows = sorted(set(notes.get(category, [])))
+                if not rows:
+                    continue
+                f.write(f"\n== {category}: {len(rows)}\n")
+                for r in rows:
+                    f.write(f"  {r}\n")
+            if self.missing_targets:
+                f.write(f"\n== SEASONS/EPISODES IN THE SET BUT NOT IN PLEX (by show): {len(self.missing_targets)}\n")
+                for (lib, title), n in self.missing_targets.most_common():
+                    f.write(f"  {lib}: {title} - {n}\n")
