@@ -34,6 +34,16 @@ def normalize_title(title: Optional[str]) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+# Sequel/part numbers: "Blood and Honey 2" must not fuzzy-match "Blood and Honey".
+# Single letters (I, V, X) are left out: they are also words and titles.
+_NUMBER_TOKEN = re.compile(r"^(?:\d+|ii|iii|iv|vi|vii|viii|ix)$")
+
+
+def title_numbers(norm: str) -> Counter:
+    """Number tokens of a normalized title (digits and Roman II-IX)."""
+    return Counter(t for t in norm.split() if _NUMBER_TOKEN.match(t))
+
+
 class _LibraryIndex:
     """All items of one library, read once per run (one Plex GET)."""
 
@@ -226,12 +236,15 @@ class PlexService:
 
         matcher = SequenceMatcher()
         matcher.set_seq2(norm)
+        numbers = title_numbers(norm)
         scored = []
         for r in idx.rows:
             if not self._year_ok(r, year):
                 continue
             best = 0.0
             for n in r["names"]:
+                if title_numbers(n) != numbers:
+                    continue  # different sequel/part number: never a fuzzy match
                 matcher.set_seq1(n)
                 if matcher.real_quick_ratio() >= FUZZY_CUTOFF and matcher.quick_ratio() >= FUZZY_CUTOFF:
                     best = max(best, matcher.ratio())
@@ -367,9 +380,8 @@ class PlexService:
         if collections:
             return collections
         
-        # If no exact matches found, print available collections for debugging
-        if not collections:
-            print(f"Available collections in library: {[c.title for lib in libraries for c in lib.collections()][:10]}")
+        # No match: note it in the debug log only (no console print, no extra Plex query)
+        self.logger.debug(f"Collection not in Plex: '{title}'")
         
         return None
     
