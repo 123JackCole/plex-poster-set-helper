@@ -117,6 +117,12 @@ def main():
             cli.dry_run, cli.force = dry_run, force
             log_path = cli.logger.start_run_log("dryrun" if dry_run else "run")
             cli.logger.info(f"Bulk run started: {' '.join(sys.argv[1:])} (log: {log_path})")
+            if not sys.stdin.isatty() and '--no-delay' not in args:
+                # Scheduled run: MediUX asks clients to spread scheduled syncs (not all on the hour)
+                import random, time
+                delay = random.randint(0, 180)
+                cli.logger.info(f"Scheduled run: waiting {delay} s before starting")
+                time.sleep(delay)
 
             if positional:
                 file_path = positional[0]

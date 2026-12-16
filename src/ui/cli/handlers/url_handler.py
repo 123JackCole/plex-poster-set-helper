@@ -207,17 +207,23 @@ class URLHandler(BaseHandler):
         except Exception as e:
             self.logger.error(f"Could not write match report: {e}")
 
-    def should_process_item(self, title, year=None, kind=None, tmdb_id=None):
+    def should_process_item(self, title, year=None, kind=None, tmdb_id=None, movie_ids=None):
         """Callback function to check if a title is in the library.
         If the title is not found, we can skip the entire MediUX set to save time.
 
         Args:
             title: Title to check.
             year: Optional year to check.
-            kind: "show" or "movie" when known.
+            kind: "show", "movie" or "collection" when known.
             tmdb_id: TMDb id from the set, when known.
+            movie_ids: For a collection: TMDb ids of its movies. The set is worth
+                fetching when Plex has at least one of them.
         """
         plex_service = self.app.plex_service
+        if kind == "collection":
+            if not movie_ids:
+                return True
+            return any(plex_service.has_tmdb_id(plex_service.movie_libraries, m) for m in movie_ids)
         if kind == "show":
             libraries = plex_service.tv_libraries
         elif kind == "movie":

@@ -190,9 +190,14 @@ class PlexService:
                 self.logger.info(f"Reading library '{library.title}' for matching...")
                 idx = _LibraryIndex(library)
                 self._index[library.title] = idx
+                with_tmdb = len({id(row) for row in idx.by_tmdb.values()})
                 self.logger.info(f"Library '{library.title}': {len(idx.rows)} items, "
-                                 f"{len(idx.by_tmdb)} with TMDb GUIDs")
+                                 f"{with_tmdb} with TMDb GUIDs")
             return idx
+
+    def has_tmdb_id(self, libraries: List, tmdb_id) -> bool:
+        """True when any of the libraries has an item with this TMDb GUID (no title check)."""
+        return any(str(tmdb_id) in self._get_index(lib).by_tmdb for lib in libraries)
 
     def _apply_mapping(self, title: str, year: Optional[int]):
         mappings = self.config.title_mappings or {}

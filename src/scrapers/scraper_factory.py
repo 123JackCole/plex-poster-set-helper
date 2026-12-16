@@ -8,6 +8,7 @@ from ..core.models import PosterInfo
 from ..core.config import Config
 from .posterdb_scraper import PosterDBScraper
 from .mediux_scraper import MediuxScraper
+from .mediux_api import MediuxApiScraper
 
 
 class ScraperFactory:
@@ -25,6 +26,7 @@ class ScraperFactory:
         self._lock = threading.Lock()
         self._posterdb_scraper = None
         self._mediux_scraper = None
+        self._mediux_api = None
     
     def scrape_url(self, url: str, should_process_item=None) -> Tuple[List[PosterInfo], List[PosterInfo], List[PosterInfo]]:
         """Scrape URL using appropriate scraper.
@@ -40,8 +42,13 @@ class ScraperFactory:
         # Each thread will use requests-based scraping instead
         if "theposterdb.com" in url:
             return self._scrape_posterdb(url)
-        elif "mediux.pro" in url and ("sets" in url or "user" in url):
-            return self._scrape_mediux(url, should_process_item=should_process_item)
+        elif ("mediux.pro" in url or "mediux.io" in url) and ("sets" in url or "user" in url):
+            # MediUX moved to mediux.io behind a bot check (2026-12): read it through
+            # the public API. One client for all threads keeps requests sequential.
+            with self._lock:
+                if self._mediux_api is None:
+                    self._mediux_api = MediuxApiScraper(config=self.config)
+            return self._mediux_api.scrape_url(url, should_process_item=should_process_item)
         elif ".html" in url:
             return self._scrape_local_html(url)
         else:
