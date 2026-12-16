@@ -6,6 +6,7 @@ from ....utils.text_utils import is_comment
 import os
 import shutil
 import time
+from urllib.parse import urlparse
 
 class URLHandler(BaseHandler):
     """Handler for URL processing operations."""
@@ -150,12 +151,21 @@ class URLHandler(BaseHandler):
             self.upload_service.process_posters(all_posters)
 
             failed = [valid_urls[i - 1] for i in sorted(results) if results[i][1]]
+            empty = [valid_urls[i - 1] for i in sorted(results) if not results[i][1] and not results[i][0]]
             self.logger.info("=" * 60)
             self.logger.info(f"Bulk import completed in {(time.monotonic() - started) / 60:.1f} min "
                              f"(scraping {scrape_seconds / 60:.1f} min)")
-            self.logger.info(f"URLs: {total_urls}, failed to scrape: {len(failed)}")
+            self.logger.info(f"URLs: {total_urls}, failed to scrape: {len(failed)}, gave 0 posters: {len(empty)}")
             for url in failed:
                 self.logger.info(f"  failed: {url}")
+            for url in empty:
+                self.logger.warning(f"  0 posters: {url}")
+            # Every URL of one site returning nothing means the site changed or blocks the scraper
+            for site in sorted({urlparse(u).hostname for u in valid_urls}):
+                site_urls = [u for u in valid_urls if urlparse(u).hostname == site]
+                if len(site_urls) >= 3 and all(u in empty or u in failed for u in site_urls):
+                    self.logger.error(f"All {len(site_urls)} {site} URLs gave no posters: the site may have "
+                                      f"changed or be blocking the scraper. Check one URL by hand.")
             for line in self.upload_service.summary_lines():
                 self.logger.info(line)
             self._write_report()
@@ -180,6 +190,8 @@ class URLHandler(BaseHandler):
         posters, error = result
         if error:
             self.logger.error(f"✗ [{done}/{total}] {url}: {error}")
+        elif not posters:
+            self.logger.warning(f"⚠ [{done}/{total}] {url}: 0 posters")
         else:
             self.logger.info(f"✓ [{done}/{total}] {url}: {len(posters)} posters")
 

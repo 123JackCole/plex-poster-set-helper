@@ -15,7 +15,9 @@ Flow for a batch of posters (process_posters):
 import os
 import tempfile
 import threading
+import time
 from collections import Counter
+from urllib.parse import urlparse
 
 import requests
 
@@ -26,6 +28,11 @@ from .upload_state import UploadState
 
 MAIN_LABEL = "plex_poster_set_helper"
 SOURCE_LABELS = ("plex_poster_set_helper_mediux", "plex_poster_set_helper_posterdb")
+
+# ThePosterDB answers 429 Too Many Requests after a short burst and then lets about
+# 30 image downloads a minute through (Set Posters runs of 2026-12-07/14).
+DOWNLOAD_INTERVALS = {"theposterdb.com": 2.0}   # seconds between downloads, per host
+RATE_LIMIT_WAITS = (60, 120, 300)              # waits before retrying a 429 (unless Retry-After)
 
 
 class PosterUploadService:
@@ -55,7 +62,9 @@ class PosterUploadService:
         self.stats = Counter()
         self.missing_targets = Counter()   # (library, show title) -> count of seasons/episodes not in Plex
         self._lock = threading.Lock()
-        self._labelled = set()             # ratingKeys whose labels were checked this run
+        self._download_lock = threading.Lock()
+        self._last_download = {}           # host -> monotonic time of the last download
+        self._labelled = set()            # ratingKeys whose labels were checked this run
         self._collection_cache = {}
         self._seasons = {}                 # show ratingKey -> {index: season}
         self._episodes = {}                # season ratingKey -> {index: episode}
@@ -168,9 +177,33 @@ class PosterUploadService:
             self.logger.error(f"✗ Could not update labels on {desc}: {e}")
 
     # ------------------------------------------------------------------ io
+    def _pace_download(self, host: str):
+        """Keep downloads from one host at least DOWNLOAD_INTERVALS[host] seconds apart."""
+        interval = DOWNLOAD_INTERVALS.get(host, 0)
+        if not interval:
+            return
+        with self._download_lock:
+            wait = self._last_download.get(host, 0) + interval - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._last_download[host] = time.monotonic()
+
     def _download_image(self, url: str):
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
         try:
-            response = self.session.get(url, timeout=30)
+            for attempt in range(len(RATE_LIMIT_WAITS) + 1):
+                self._pace_download(host)
+                response = self.session.get(url, timeout=30)
+                if response.status_code != 429:
+                    break
+                self.stats["download_rate_limited"] += 1
+                if attempt == len(RATE_LIMIT_WAITS):
+                    break
+                retry_after = response.headers.get("Retry-After", "")
+                wait = (max(5, min(int(retry_after), 300)) if retry_after.isdigit()
+                        else RATE_LIMIT_WAITS[attempt])
+                self.logger.warning(f"{host} answered 429 Too Many Requests; waiting {wait} s, then retrying")
+                time.sleep(wait)
             response.raise_for_status()
             suffix = '.jpg'
             if url.lower().endswith('.png'):
@@ -271,7 +304,7 @@ class PosterUploadService:
             f"Plex targets: duplicates dropped {s['duplicates_dropped']}, unchanged skipped {s['unchanged_skipped']}, "
             f"season/episode not in Plex {s['target_not_in_plex']}",
             f"Uploads: done {s['uploaded']}, would upload {s['would_upload']}, failed {s['upload_failed']}, "
-            f"download failed {s['download_failed']}",
+            f"download failed {s['download_failed']} (429 rate-limit answers: {s['download_rate_limited']})",
             f"Labels: already set {s['labels_already_set']}, writes {g['label']}, would write {g['would_label']}",
             f"Plex writes: {g['plex_writes']}, busy errors {g['busy_errors']}, retries {g['retries']}, "
             f"gave up {g['gave_up']}",
